@@ -186,11 +186,13 @@ Run `uv run pytest` for the default suite. Portfolio installations use
 
 - `scripts/run_portfolio.py --phase open --inspect --no-enrich`: read-only ownership/risk plan.
 - `scripts/run_portfolio.py --phase risk --live --no-enrich`: paper protection only.
+- At 09:35 ET, `scripts/supervise_portfolio_open.py` starts the paper rebalance. Run the same command with `--recover` at 09:40 and 09:45 ET. Both follow-ups share one durable retry. They require an exact broker-confirmed late sale and an empty open-order list before the usual guard recalculates the portfolio.
 - `scripts/portfolio_health.py`: independent completed-work watchdog.
 - `scripts/portfolio_close.py`: report once after the actual exchange close.
 - `scripts/portfolio_lab.py`: frozen research; no order authority.
 - `scripts/portfolio_lab.py --prepare`: seal next decisions before that session opens.
 - `scripts/capture_research_market.py`: read-only minute quotes for the frozen research universe.
+- After 16:16 ET, `scripts/audit_quote_coverage.py` checks rejected live quotes against historical SIP as of each observation. The report is separate from forward evidence and trading.
 - `scripts/verify_portfolio_replays.py`: compare captured production cycles offline.
 - `scripts/run_pead_shadow.py --phase collect|observe|close`: prospective earnings evidence and virtual fills only.
 - `scripts/portfolio_backup.py`: private backup plus temporary restoration/hash check.

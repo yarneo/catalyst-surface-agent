@@ -475,7 +475,7 @@ async function renderLive() {
       etf: "ETF mean-reversion", regime: "QLD regime",
       managed_futures: "Managed futures", cash_park: "BIL cash park",
       nasdaq_router: "QQQ beta from routing",
-      crypto: "Crypto trend", pead: "PEAD", unowned: "Unowned",
+      crypto: "Crypto trend", pead: "PEAD", unowned: "Unowned", account: "Account-wide",
     })[n] || n;
     const moneyCell = v => {
       const n = Number(v || 0);
@@ -489,15 +489,20 @@ async function renderLive() {
       { h: "Realized", cell: r => moneyCell(r.realized_pnl) },
       { h: "Open P&L", cell: r => moneyCell(r.unrealized_pnl) },
       { h: "Income", cell: r => moneyCell(r.income) },
+      { h: "Fees", cell: r => moneyCell(r.fees) },
       { h: "Total", cell: r => moneyCell(r.total_pnl) },
       { h: "Risk contribution", cell: r => r.risk_contribution == null
           ? h("span.t-muted", "building…")
           : h("span.t-num", (Number(r.risk_contribution) * 100).toFixed(1) + "%") },
     ], attrRows);
+    const check = LIVE.sleeveAttribution?.reconciliation;
     const attributionCard = h("div.card.card-pad",
       sectionHead("What is driving the result",
-        "P&L is grouped by the sleeve that owns each position. Risk contribution uses recent covariance, so diversifiers can show a negative contribution."),
-      h("div.mt-16", attrRows.length ? attrTable : h("p.dim", "No attributable activity yet.")));
+        "Each total includes the strategy’s fills, current holdings, credited income and posted fees."),
+      h("div.mt-16", attrRows.length ? attrTable : h("p.dim", "No attributable activity yet.")),
+      check ? h("p.caption", check.status === "MATCHED"
+        ? "Strategy totals reconcile to broker equity within $" + check.tolerance_usd.toFixed(2) + "."
+        : "Reconciliation pending. The gap to broker equity is $" + check.equity_difference.toFixed(2) + ".") : null);
 
     /* ---- AI counterfactual + execution quality + shadow QLD challengers ---- */
     const ai = LIVE.aiAttribution || {};

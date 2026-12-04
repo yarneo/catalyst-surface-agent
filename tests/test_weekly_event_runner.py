@@ -233,3 +233,56 @@ def test_exit_id_advances_only_after_a_terminal_result(runner, tmp_path):
         "fill": {"how": "unfilled"}}, recorded_at=NOW)
     second, fresh = runner._exit_coid(ledger, event)
     assert fresh and second != first
+
+
+def test_options_use_receipt_time_and_recheck_after_model(runner, monkeypatch, tmp_path):
+    fake, book, ledger = drive(runner, monkeypatch, tmp_path, NOW, enable=True)
+    # The chain now arrives after the scheduler tick. The market moves while the model is running.
+    clock = [NOW + dt.timedelta(seconds=3)]
+    fake.now = clock[0] + dt.timedelta(seconds=1)
+    monkeypatch.setattr(runner, "now_et", lambda: clock[0])
+    def model(*args):
+        clock[0] = NOW + dt.timedelta(seconds=100)
+        return True, {"confirmed": True}
+    monkeypatch.setattr(runner, "_semantic_recheck", model)
+    monkeypatch.setattr(runner, "open_spread", lambda *a, **kw: pytest.fail("stale second surface"))
+    assert runner.main() == 0
+    events = AuditLedger(ledger).read()
+    assert any(row.event_type == "weekly_surface_decision" for row in events)
+    assert any(row.event_type == "weekly_entry_gate_error" for row in events)
+    assert not Book(book).open_entries
+
+
+def test_new_quote_after_scheduler_start_is_valid_at_receipt(runner, monkeypatch, tmp_path):
+    fake, _, ledger = drive(runner, monkeypatch, tmp_path, NOW)
+    clock = [NOW]
+    monkeypatch.setattr(runner, "now_et", lambda: clock[0])
+    original = fake.stock_snapshot
+    def received(symbol, **kwargs):
+        clock[0] += dt.timedelta(seconds=5)
+        fake.now = clock[0]
+        return original(symbol, **kwargs)
+    monkeypatch.setattr(fake, "stock_snapshot", received)
+    monkeypatch.setattr(runner, "_semantic_recheck", lambda *a: (True, {"confirmed": True}))
+    assert runner.main() == 0
+    events = [row.event_type for row in AuditLedger(ledger).read()]
+    assert "weekly_surface_recheck" in events and "weekly_shadow_entry" in events
+    assert "weekly_entry_gate_error" not in events
+
+
+def test_private_shadow_books_once_and_has_no_broker_order_authority(runner, monkeypatch, tmp_path):
+    import json
+    fake, book, ledger = drive(runner, monkeypatch, tmp_path, NOW)
+    p = tmp_path/"plan.json"
+    plan = json.loads(p.read_text())
+    plan["deployment_profile"] = "event_options_shadow"
+    atomic_write_plan(p, plan)
+    sys.argv.append("--production-shadow")
+    # The shadow budget of 2% funds one contract at this price.
+    monkeypatch.setattr(fake, "account", lambda: {"account_number": "PA-WEEKLY", "equity": "200000"})
+    monkeypatch.setattr(fake, "positions", lambda: pytest.fail("virtual book read broker inventory"))
+    monkeypatch.setattr(runner, "_semantic_recheck", lambda *a: (True, {"confirmed": True}))
+    monkeypatch.setattr(runner, "open_spread", lambda *a, **kw: pytest.fail("broker order"))
+    assert runner.main() == 0 and runner.main() == 0
+    assert [e.qty for e in Book(book).open_entries] == [1]
+    assert [r.event_type for r in AuditLedger(ledger).read()].count("weekly_shadow_entry_booked") == 1

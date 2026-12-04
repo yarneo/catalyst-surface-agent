@@ -16,7 +16,7 @@ import hashlib
 import math
 import subprocess
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,8 @@ from dotenv import dotenv_values  # noqa: E402
 from trading_bot.options.book import Book, BookEntry  # noqa: E402
 from trading_bot.options.clock import ET, now_et  # noqa: E402
 from trading_bot.options.execution import close_spread, open_spread  # noqa: E402
+from trading_bot.options.spreads import marketable_limit  # noqa: E402
+from trading_bot.options.surface_quality import static_arbitrage_report  # noqa: E402
 from trading_bot.options.iv import Quote  # noqa: E402
 from trading_bot.options.mcp import MCPClient  # noqa: E402
 from trading_bot.options.occ import BadOCC, parse  # noqa: E402
@@ -261,15 +263,36 @@ def _recover_entries(
 
 def _exit_entry(
     mcp: MCPClient, book: Book, ledger: AuditLedger, entry: BookEntry,
-    *, now: dt.datetime, enable_orders: bool, reason: str,
+    *, now: dt.datetime, enable_orders: bool, reason: str, virtual_book: bool = False,
 ) -> int:
     event_id = entry.id.rsplit("-recovered", 1)[0]
     coid, new_intent = _exit_coid(ledger, event_id)
     payload = {"event_id": event_id, "entry_id": entry.id,
                "qty": entry.qty, "reason": reason, "client_order_id": coid}
     if not enable_orders:
-        ledger.append("weekly_shadow_exit", payload, recorded_at=now)
-        log(f"SHADOW — would close {entry.underlying}: {reason}")
+        if not virtual_book:
+            ledger.append("weekly_shadow_exit", payload, recorded_at=now)
+            log(f"SHADOW — would close {entry.underlying}: {reason}")
+            return 0
+        symbols = [leg.symbol for leg in entry.as_legs()]
+        quotes = _quote_map(
+            mcp.option_latest_quote(",".join(symbols), feed="indicative"),
+            symbols)
+        if any(symbol not in quotes or not quotes[symbol].usable()
+               for symbol in symbols):
+            ledger.append("weekly_shadow_exit_quote_error", payload,
+                          recorded_at=now)
+            log(f"SHADOW — {entry.underlying} exit quote unavailable; will retry")
+            return 2
+        exit_price = marketable_limit(
+            entry.as_legs(), quotes, intent="close", buffer=.02)
+        book.close(entry.id, exit_price=exit_price, reason=reason,
+                   when=now.isoformat(timespec="seconds"))
+        pnl = -(exit_price + entry.entry) * 100.0 * entry.qty
+        ledger.append("weekly_shadow_exit", {
+            **payload, "exit_price": exit_price, "realized_pnl": pnl,
+        }, recorded_at=now)
+        log(f"SHADOW CLOSED {entry.underlying} x{entry.qty}; P/L ${pnl:,.2f}")
         return 0
     ledger.append(
         "weekly_exit_intent" if new_intent else "weekly_exit_retry",
@@ -298,42 +321,60 @@ def _exit_entry(
     return 0
 
 
-def _enter(
-    mcp: MCPClient, book: Book, ledger: AuditLedger,
-    event: dict[str, Any], *, now: dt.datetime, equity: float,
-    featherless_key: str, enable_orders: bool,
-) -> int:
-    schedule = _schedule(event["schedule"])
-    policy = _policy(schedule)
-    clock = mcp.market_clock()
-    if not bool(clock.get("is_open")):
+def _entry_surface(mcp, ledger, schedule, policy, *, event_type):
+    if not bool(mcp.market_clock().get("is_open")):
         raise ValueError("Alpaca market clock is closed")
-    spot = _latest_spot(
-        mcp.stock_snapshot(schedule.symbol, feed="iex"), schedule.symbol, now=now)
+    snapshot = mcp.stock_snapshot(schedule.symbol, feed="iex")
+    spot = _latest_spot(snapshot, schedule.symbol, now=now_et())
     chain = mcp.option_chain(
         schedule.symbol, feed="indicative", limit=1000,
         expiration_date=schedule.expiry,
         strike_price_gte=spot * .97, strike_price_lte=spot * 1.03)
-    surface = surface_from_mcp(
-        payload=chain, spot=spot, observed_at=now, policy=policy)
-    live_gate = evaluate_entry(now=now, surface=surface, policy=policy)
-    ledger.append("weekly_surface_decision", {
-        "event_id": schedule.event_id, "decision": live_gate,
+    observed = now_et()
+    _latest_spot(snapshot, schedule.symbol, now=observed)
+    quality = static_arbitrage_report(chain, underlying=schedule.symbol, expiry=schedule.expiry)
+    surface = surface_from_mcp(payload=chain, spot=spot, observed_at=observed, policy=policy)
+    gate = evaluate_entry(now=observed, surface=surface, policy=policy)
+    ledger.append(event_type, {
+        "event_id": schedule.event_id, "decision": gate, "surface_quality": quality,
         "premium_to_spot": surface.executable_debit(policy.order_buffer) / spot,
-    }, recorded_at=now)
+    }, recorded_at=observed)
+    return observed, surface, gate, snapshot
+
+
+def _enter(
+    mcp: MCPClient, book: Book, ledger: AuditLedger,
+    event: dict[str, Any], *, equity: float, featherless_key: str,
+    enable_orders: bool, aggregate_risk_pct: float, per_event_risk_pct: float,
+    virtual_book: bool = False,
+) -> int:
+    schedule = _schedule(event["schedule"])
+    policy = _policy(schedule)
+    now, surface, live_gate, snapshot = _entry_surface(
+        mcp, ledger, schedule, policy, event_type="weekly_surface_decision")
     if not live_gate.eligible or live_gate.spread is None:
         log(f"{schedule.symbol}: NO TRADE — {'; '.join(live_gate.reasons)}")
         return 0
 
     semantic_ok, semantic_evidence = _semantic_recheck(
         mcp, featherless_key, event, now)
+    now = now_et()
     ledger.append("weekly_semantic_recheck", {
         "event_id": schedule.event_id, **semantic_evidence}, recorded_at=now)
+    if semantic_ok and event["promotion"]["promoted"]:
+        if not schedule.entry_start <= now <= schedule.entry_end:
+            log(f"{schedule.symbol}: entry window ended during model review")
+            return 0
+        now, surface, live_gate, snapshot = _entry_surface(
+            mcp, ledger, schedule, policy, event_type="weekly_surface_recheck")
+        if not live_gate.eligible or live_gate.spread is None:
+            log(f"{schedule.symbol}: NO TRADE — {'; '.join(live_gate.reasons)}")
+            return 0
     promotion = evaluate_promotion(
         consensus=_consensus(event), semantic_confirmed=semantic_ok,
         replay=_replay(event), schedule=schedule,
         current_premium_to_spot=(
-            surface.executable_debit(policy.order_buffer) / spot),
+            surface.executable_debit(policy.order_buffer) / surface.spot),
         current_total_spread_pct=surface.total_spread_pct)
     ledger.append("weekly_live_promotion", {
         "event_id": schedule.event_id, "decision": promotion}, recorded_at=now)
@@ -344,8 +385,10 @@ def _enter(
     spread = live_gate.spread
     registered_risk = sum(
         row.max_loss * 100.0 * row.qty for row in book.open_entries)
-    aggregate_room = max(0.0, equity * .25 - registered_risk)
-    assigned_room = max(0.0, float(event["max_loss_budget_usd"]))
+    aggregate_room = max(0.0, equity * aggregate_risk_pct - registered_risk)
+    assigned_room = min(
+        max(0.0, float(event["max_loss_budget_usd"])),
+        equity * per_event_risk_pct)
     qty = math.floor(min(aggregate_room, assigned_room) /
                      (spread.max_loss * 100.0))
     if qty < 1:
@@ -353,16 +396,50 @@ def _enter(
         return 0
     legs = [{"symbol": leg.symbol, "side": leg.side,
              "ratio_qty": leg.ratio_qty} for leg in spread.legs]
+    replay = _replay(event)
+    dte = (dt.date.fromisoformat(schedule.expiry) - now.date()).days
+    time_bucket = ("open" if now.hour < 11 else
+                   "midday" if now.hour < 14 else "close")
     coid = _coid(schedule.event_id, "entry")
     intent = {
         "event_id": schedule.event_id, "symbol": schedule.symbol,
         "client_order_id": coid, "qty": qty, "debit": spread.max_loss,
         "max_loss": spread.max_loss, "max_profit": spread.max_profit,
         "total_max_loss_usd": qty * spread.max_loss * 100.0, "legs": legs,
+        # Measurement-only fields: none can change eligibility, sizing, or the
+        # submitted order.  They let later reviews compare forecast, quote and
+        # fill without reconstructing state from mutable market data.
+        "forecast_probability": (
+            replay.adverse_win_rate if replay is not None else None),
+        "forecast_source": "historical adverse-envelope win rate",
+        "quoted_mid": (surface.total_bid + surface.total_ask) / 2.0,
+        "quoted_executable": surface.executable_debit(policy.order_buffer),
+        "execution_bucket": f"{schedule.symbol}|{max(0, dte)}d|{time_bucket}",
     }
+    now = now_et()
+    _latest_spot(snapshot, schedule.symbol, now=now)
+    final_gate = evaluate_entry(now=now, surface=replace(surface, observed_at=now), policy=policy)
+    if not final_gate.eligible:
+        ledger.append("weekly_entry_expired", {"event_id": schedule.event_id, "reasons": final_gate.reasons},
+                      recorded_at=now)
+        return 0
     if not enable_orders:
         ledger.append("weekly_shadow_entry", intent, recorded_at=now)
-        log(f"SHADOW — would open {schedule.symbol} straddle x{qty}; "
+        if not virtual_book:
+            log(f"SHADOW — would open {schedule.symbol} straddle x{qty}")
+            return 0
+        book.add(BookEntry(
+            id=schedule.event_id, underlying=schedule.symbol,
+            structure=spread.structure, legs=legs, qty=qty,
+            entry=spread.max_loss, max_profit=spread.max_profit,
+            max_loss=spread.max_loss,
+            opened_at=now.isoformat(timespec="seconds")))
+        ledger.append("weekly_shadow_entry_booked", {
+            "event_id": schedule.event_id, "qty": qty,
+            "entry_price": spread.max_loss,
+            "total_max_loss_usd": intent["total_max_loss_usd"],
+        }, recorded_at=now)
+        log(f"SHADOW OPENED {schedule.symbol} straddle x{qty}; "
             f"max loss ${intent['total_max_loss_usd']:,.0f}")
         return 0
     ledger.append("weekly_entry_intent", intent, recorded_at=now)
@@ -408,6 +485,8 @@ def _refresh_plan(
             deadline += dt.timedelta(days=7)
         command.extend(["--start", start.isoformat(),
                         "--deadline", deadline.isoformat()])
+    if args.production_shadow:
+        command.append("--production-shadow")
     return subprocess.run(command, cwd=ROOT, check=False).returncode
 
 
@@ -418,7 +497,7 @@ def _emergency_flat_without_plan(
     config = dotenv_values(ROOT / args.env)
     key, secret = config.get("ALPACA_API_KEY"), config.get("ALPACA_SECRET_KEY")
     expected_account = str(config.get("ALPACA_ACCOUNT_NUMBER") or "")
-    if not key or not secret or not expected_account:
+    if not key or not secret or (not args.production_shadow and not expected_account):
         log("cannot manage open risk: Alpaca configuration is incomplete")
         return 5
     if args.enable_orders and config.get("WEEKLY_EVENT_ENABLE_ORDERS") != "YES":
@@ -428,14 +507,14 @@ def _emergency_flat_without_plan(
     with MCPClient(str(key), str(secret), live=args.enable_orders,
                    paper=True, timeout=90) as mcp:
         account = mcp.account()
-        if str(account.get("account_number") or "") != expected_account:
+        if expected_account and str(account.get("account_number") or "") != expected_account:
             log("ACCOUNT PIN FAILED — refusing all actions")
             return 5
         code = 0
         for entry in list(book.open_entries):
             code = max(code, _exit_entry(
                 mcp, book, ledger, entry, now=now,
-                enable_orders=args.enable_orders,
+                enable_orders=args.enable_orders, virtual_book=args.production_shadow,
                 reason="weekly plan unavailable; fail-safe flatten"))
         return code
 
@@ -454,7 +533,10 @@ def main() -> int:
     parser.add_argument("--enable-orders", action="store_true")
     parser.add_argument("--flatten", action="store_true")
     parser.add_argument("--no-auto-plan", action="store_true")
+    parser.add_argument("--production-shadow", action="store_true")
     args = parser.parse_args()
+    if args.production_shadow and args.enable_orders:
+        parser.error("--production-shadow can never be combined with --enable-orders")
 
     lock_path = ROOT / args.lock
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -481,6 +563,10 @@ def main() -> int:
                 log(f"weekly plan unavailable: {type(exc).__name__}: {exc}")
                 return 2
         assert plan is not None
+        if (args.production_shadow
+                and plan.get("deployment_profile") != "event_options_shadow"):
+            log("shadow profile refused a plan built for another deployment")
+            return 5
         window = _window(plan)
         if now >= window.deadline and not book.open_entries and not args.no_auto_plan:
             if _refresh_plan(args, window) != 0:
@@ -488,13 +574,18 @@ def main() -> int:
                 return 2
             plan = read_plan(plan_path)
             window = _window(plan)
+            if (args.production_shadow
+                    and plan.get("deployment_profile") != "event_options_shadow"):
+                log("shadow profile refused a rollover plan built for another deployment")
+                return 5
 
         config = dict(dotenv_values(ROOT / args.featherless_env))
         config.update(dotenv_values(ROOT / args.env))
         key, secret = config.get("ALPACA_API_KEY"), config.get("ALPACA_SECRET_KEY")
         featherless_key = config.get("FEATHERLESS_API_KEY")
         expected_account = str(config.get("ALPACA_ACCOUNT_NUMBER") or "")
-        if not key or not secret or not featherless_key or not expected_account:
+        if not key or not secret or not featherless_key \
+                or (not args.production_shadow and not expected_account):
             log("weekly executor configuration is incomplete")
             return 5
         if args.enable_orders and config.get("WEEKLY_EVENT_ENABLE_ORDERS") != "YES":
@@ -511,14 +602,22 @@ def main() -> int:
             account = mcp.account()
             actual_account = str(account.get("account_number") or "")
             actual_hash = hashlib.sha256(actual_account.encode()).hexdigest()
-            if actual_account != expected_account or actual_hash != plan["account_sha256"]:
+            if ((expected_account and actual_account != expected_account)
+                    or actual_hash != plan["account_sha256"]):
                 log("ACCOUNT PIN FAILED — refusing all actions")
                 return 5
-            raw_positions = mcp.positions()
-            _recover_entries(mcp, book, ledger, events, now)
-            options, shares = _positions(raw_positions)
-            diff = book.reconcile(options)
-            can_enter = not diff and not shares
+            if args.production_shadow:
+                # This book is virtual. Comparing it to broker inventory would
+                # turn every simulated fill into a false reconciliation error
+                # and could never be allowed to affect the production book.
+                diff, shares, can_enter = {}, {}, True
+            else:
+                raw_positions = mcp.positions()
+                _recover_entries(mcp, book, ledger, events, now)
+                options, shares = _positions(raw_positions)
+                diff = book.reconcile(options)
+                can_enter = not diff and not shares
+            now = now_et()
             if diff:
                 ledger.append("weekly_reconciliation_mismatch", {"diff": diff},
                               recorded_at=now)
@@ -542,30 +641,37 @@ def main() -> int:
                     "event next-session exit")
                 code = max(code, _exit_entry(
                     mcp, book, ledger, entry, now=now,
-                    enable_orders=args.enable_orders, reason=reason))
+                    enable_orders=args.enable_orders, reason=reason, virtual_book=args.production_shadow))
 
             actions = {}
             for event in events:
                 schedule = _schedule(event["schedule"])
                 entry = _entry_for(book, schedule.event_id)
                 action = event_lifecycle(
-                    now=now, schedule=schedule, has_position=entry is not None,
+                    now=now_et(), schedule=schedule, has_position=entry is not None,
                     entry_was_attempted=_entry_attempted(
                         ledger, schedule.event_id, live=args.enable_orders),
                     global_deadline=window.deadline)
                 actions[schedule.event_id] = action
                 if action == "ENTER" and can_enter and code == 0:
                     try:
+                        aggregate_risk_pct, per_event_risk_pct = .25, 1.0
+                        if args.production_shadow:
+                            planned_risk = plan.get("portfolio", {})
+                            aggregate_risk_pct = min(float(planned_risk.get("aggregate_risk_pct", .05)), .05)
+                            per_event_risk_pct = min(float(planned_risk.get("per_event_risk_pct", .02)), .02)
                         code = max(code, _enter(
-                            mcp, book, ledger, event, now=now,
+                            mcp, book, ledger, event, virtual_book=args.production_shadow,
                             equity=float(account["equity"]),
                             featherless_key=str(featherless_key),
-                            enable_orders=args.enable_orders))
+                            enable_orders=args.enable_orders,
+                            aggregate_risk_pct=aggregate_risk_pct,
+                            per_event_risk_pct=per_event_risk_pct))
                     except Exception as exc:  # noqa: BLE001 — no-trade boundary
                         ledger.append("weekly_entry_gate_error", {
                             "event_id": schedule.event_id,
                             "error_type": type(exc).__name__, "error": str(exc),
-                        }, recorded_at=now)
+                        }, recorded_at=now_et())
                         log(f"{schedule.symbol}: NO TRADE — {type(exc).__name__}: {exc}")
 
             ledger.append("weekly_cycle", {
@@ -574,15 +680,22 @@ def main() -> int:
                 "actions": actions, "can_enter": can_enter,
                 "open_entries": len(book.open_entries),
                 "window": plan["window"], "orders_enabled": args.enable_orders,
-            }, recorded_at=now)
+            }, recorded_at=now_et())
             try:
-                ledger.append("weekly_alpaca_outcome", {
-                    "account": mcp.account(),
-                    "portfolio_history": mcp.portfolio_history(
-                        period="1D", timeframe="5Min"),
-                    "fill_activities": mcp.account_activities(
-                        activity_types=["FILL"]),
-                }, recorded_at=now_et())
+                if args.production_shadow:
+                    ledger.append("weekly_shadow_outcome", {
+                        "account_equity": float(account["equity"]),
+                        "open_virtual_positions": len(book.open_entries),
+                        "realized_virtual_pnl": book.realised_pnl(),
+                    }, recorded_at=now_et())
+                else:
+                    ledger.append("weekly_alpaca_outcome", {
+                        "account": mcp.account(),
+                        "portfolio_history": mcp.portfolio_history(
+                            period="1D", timeframe="5Min"),
+                        "fill_activities": mcp.account_activities(
+                            activity_types=["FILL"]),
+                    }, recorded_at=now_et())
             except Exception as exc:  # noqa: BLE001 — exit has already run
                 ledger.append("weekly_outcome_read_error", {
                     "error_type": type(exc).__name__, "error": str(exc),

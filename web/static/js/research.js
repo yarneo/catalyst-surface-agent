@@ -68,6 +68,11 @@ async function renderStrategy() {
         (access.capabilities?.sip==="SUBSCRIPTION_REQUIRED"?"blocked by the account subscription.":"unavailable or not selected."):"Price-feed access has not been checked."),
         h("p","Options: "+(eventInput.classified||0)+" / "+(eventInput.candidates||0)+" candidate events classified by the model committee. Classification alone does not approve a trade."),
         h("p.caption","AI runs for nonzero trade targets. Missing news or a failed model is recorded as unavailable, not as agreement with the trading rules. Sector context comes from fixed proxy companies, not direct ETF announcements."));
+      const audit = inputs.historical_quote_audit;
+      if (audit?.status === "MEASURED") inputCard.appendChild(h("p",
+        "After the close on " + Dashboard.date(audit.session) + ", consolidated quotes passed " +
+        audit.usable_historical + " of " + audit.rejected_live + " checks that failed live. " +
+        "This comparison measures feed coverage and earns no forward-trading credit."));
       body.appendChild(h("div.section",inputCard));
 
       body.appendChild(h("div.section",sectionHead("What each test is trying to improve"),

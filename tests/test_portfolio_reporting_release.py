@@ -199,3 +199,27 @@ def test_close_dispatch_follows_exchange_half_day(monkeypatch,tmp_path):
     assert close.main()==0 and len(calls)==1
     (tmp_path / "portfolio_cycles.json").write_text(json.dumps({"phases":{"close":{"last_success_at":"2026-11-27T18:05:00+00:00"}}}))
     assert close.main()==0 and len(calls)==1
+
+
+def test_sleeve_totals_reconcile_despite_broker_basis_changes():
+    from trading_bot.attribution import portfolio_pnl
+    raw = [{"activity_type": "JNLC", "net_amount": "1000"},
+           {"activity_type": "CSD", "net_amount": "100"},
+           {"activity_type": "CSW", "net_amount": "-50"},
+           {"activity_type": "FILL", "side": "buy", "symbol": "A", "qty": 2, "price": 100},
+           {"activity_type": "FILL", "side": "buy", "symbol": "A", "qty": 2, "price": 150},
+           {"activity_type": "FILL", "side": "sell", "symbol": "A", "qty": 2, "price": 135},
+           {"activity_type": "DIV", "symbol": "A", "net_amount": "4"},
+           {"activity_type": "FEE", "net_amount": "-1"}]
+    account = {"cash": 823, "equity_raw": 1113}
+    position = {"symbol": "A", "qty": 2, "market_value": 290, "unrealized_pl": -10}
+    report = portfolio_pnl(raw, [position], account, lambda s: "stocks")
+    stocks, fees = report["rows"]
+    assert (stocks["realized_pnl"], stocks["unrealized_pnl"], stocks["total_pnl"]) == (70, -10, 64)
+    assert fees["sleeve"] == "account" and fees["total_pnl"] == -1
+    assert report["reconciliation"]["status"] == "MATCHED"
+    assert report["reconciliation"]["net_pnl"] == 63
+    bad = portfolio_pnl(raw + [{"activity_type": "SSP"}], [{**position, "qty": 3}], account, lambda s: "stocks")
+    assert bad["reconciliation"]["status"] == "CHECK_REQUIRED"
+    assert bad["reconciliation"]["holdings_gaps"] == ["A"]
+    assert bad["reconciliation"]["unclassified_activities"] == ["SSP"]

@@ -30,10 +30,14 @@ def run():
 
 def freeze_manifest(cohort, config, end, at=None):
     at = at or iso_now()
-    frozen_day = datetime.fromisoformat(at).astimezone(ZoneInfo("America/New_York")).date()
-    # An intraday freeze cannot claim the already elapsed opening fill as a
-    # forward observation. Start after the entire freeze session.
-    return {"cohort": cohort, "frozen_at": at, "start_after": str(max(end, frozen_day)), **config}
+    frozen = datetime.fromisoformat(at)
+    if frozen.tzinfo is None:
+        raise ValueError("cohort freeze requires an aware timestamp")
+    frozen = frozen.astimezone(ZoneInfo("America/New_York"))
+    bounds = session_bounds(frozen.date())
+    # Before the bell, today's plan can still be sealed prospectively.
+    start_after = end if bounds and frozen < bounds[0] else max(end, frozen.date())
+    return {"cohort": cohort, "frozen_at": at, "start_after": str(start_after), **config}
 
 
 def context():
@@ -47,7 +51,7 @@ def context():
     root = Path(__file__).resolve().parents[1]
     # Reporting/transport repairs must not restart a trading-model cohort.
     source_paths = [Path(__file__).resolve(), *(root / "src/trading_bot" / p for p in
-        ("portfolio_research.py", "forward_lab.py", "shadow_regime.py", "ownership.py",
+        ("archive_frames.py", "portfolio_research.py", "forward_lab.py", "shadow_regime.py", "ownership.py",
          "live/managed_futures_executor.py", "risk/sizing.py", "portfolio_simulator.py", "simulation_policy.py", "pead_shadow.py", "market_tape.py")),
         *sorted((root / "src/trading_bot/strategies").glob("*.py"))]
     source_hash = fingerprint([(p.relative_to(root).as_posix(), hashlib.sha256(p.read_bytes()).hexdigest()) for p in source_paths])

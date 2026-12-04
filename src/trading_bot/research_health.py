@@ -25,6 +25,7 @@ def research_inputs(data, *, now=None):
     plan = read("event_options_shadow/weekly_plan.json")
     events = plan.get("events", [])
     return {"sentiment": news, "quote_access": read("research/quote_feed.json"),
+        "historical_quote_audit": read("research/quote_audit_latest.json"),
         "events": {"observed_at": plan.get("generated_at"), "candidates": len(events),
             "classified": sum(bool(e.get("semantic")) for e in events),
             "notes": plan.get("semantic_committee_reasons", []),

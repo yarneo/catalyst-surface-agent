@@ -256,7 +256,7 @@ def replay_cycle(snapshot, frames, prices, *, cost_bps=5, capture_to=None,
             "engine":"production_orchestrator","fill_model":f"{cost_bps}bp modeled venue quotes"}
 
 
-def verify_recorded_cycle(folder):
+def verify_recorded_cycle(folder, *, compatible_engines=()):
     """Re-run production against its exact broker reads, quotes and responses.
 
     Requests must match in sequence and quantity. Nothing is submitted, and a
@@ -267,13 +267,13 @@ def verify_recorded_cycle(folder):
     import json
     import socket
     import sys
-    import pandas as pd
     import requests
-    from .evidence import PlaybackClient, ReplayMismatch, engine_fingerprint
+    from ..archive_frames import read_frames
+    from .evidence import PlaybackClient, ReplayMismatch, decode, engine_fingerprint
     from .. import allocations, config, learning, marketdata
     from ..live import executor, regime_executor, managed_futures_executor, cash_park_executor
     from ..live.executor import ExecutorState, PaperExecutor
-    from ..sessions import ET
+    from ..sessions import ET, session_bounds
     from ..signals.overlay import SignalOverlay
 
     folder=Path(folder)
@@ -286,8 +286,14 @@ def verify_recorded_cycle(folder):
         return {"status":"INCOMPLETE_CAPTURE","order_authority":False,"network_access":False}
     rows=[json.loads(line) for line in (folder/"broker.jsonl").read_text().splitlines()]
     raw_frames=json.loads((folder/"signals.json").read_text())
-    frames={s:pd.DataFrame(raw["data"],columns=raw["columns"],index=pd.to_datetime(raw["index"]))
-            for s,raw in raw_frames.items()}
+    moment=datetime.fromisoformat(meta["at"]).astimezone(ET)
+    if (session_bounds(moment.date()) is None and meta["status"] == "COMPLETED"
+            and meta.get("arguments", {}).get("live") is False and rows
+            and rows[0]["method"] == "get_clock" and decode(rows[0]["result"]).is_open is False
+            and not any(row["method"] in {"submit_order", "close_position", "cancel_order_by_id"} for row in rows)):
+        return {"status": "MARKET_CLOSED", "session": str(moment.date()), "cycle": folder.name,
+                "engine_hash": meta.get("engine_hash"), "network_access": False, "order_authority": False}
+    frames=read_frames(raw_frames)
     root=Path(__file__).resolve().parents[3]
     path=root/"scripts/run_portfolio.py"
     spec=importlib.util.spec_from_file_location("recorded_portfolio_replay",path)
@@ -297,7 +303,6 @@ def verify_recorded_cycle(folder):
     initial=ExecutorState(**meta["initial_state"])
     saved=[]
     champions={s:learning.Champion(**v) for s,v in meta["champions"].items()}
-    moment=datetime.fromisoformat(meta["at"]).astimezone(ET)
     signal_day=datetime.fromisoformat(meta["signal_session"]).date()
     def series(symbol,period="400d",min_bars=1):
         out=marketdata.completed_bars(frames[symbol],symbol)["close"]
@@ -365,7 +370,7 @@ def verify_recorded_cycle(folder):
             error=cause
             break
         cause=cause.__cause__
-    same_engine=meta.get("engine_hash")==engine_fingerprint(root)
+    same_engine=meta.get("engine_hash") in {engine_fingerprint(root), *compatible_engines}
     actual=asdict(saved[-1] if saved else initial)
     expected=meta.get("final_state",meta["initial_state"])
     different=[k for k in expected if k!="updated_at" and actual.get(k)!=expected[k]]

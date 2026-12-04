@@ -2,7 +2,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
-import pandas as pd
+from ..archive_frames import read_frames
 
 from .evidence import decode
 from .replay import replay_cycle, verify_recorded_cycle
@@ -19,6 +19,7 @@ def compare_cycle(folder, *, exact=None):
     report={"version":VERSION,"cycle":folder.name,"session":exact.get("session"),
         "engine_hash":meta.get("engine_hash"),"passed":False,"order_authority":False,
         "network_access":False,"exact_replay":exact["status"],"status":"AWAITING_COMPLETE_CAPTURE"}
+    if exact["status"] == "MARKET_CLOSED":return {**report, "status": "MARKET_CLOSED"}
     if not all(k in meta for k in ("cash","positions","final_account","final_positions")):return report
     if exact["status"] not in {"MATCHED","MATCHED_FAILED_EXECUTION","MATCHED_CHANGED_ENGINE","LEGACY_INPUT_PRECISION"}:
         return {**report,"status":"REPLAY_MISMATCH"}
@@ -78,8 +79,7 @@ def compare_cycle(folder, *, exact=None):
     # Use observed fill prices, but let the simulated account independently
     # calculate quantities/cash/equity after each order. Broker account balances
     # are never injected into the simulated ledger after initialization.
-    frames={s:pd.DataFrame(r["data"],columns=r["columns"],index=pd.to_datetime(r["index"]))
-            for s,r in json.loads((folder/"signals.json").read_text()).items()}
+    frames=read_frames(json.loads((folder/"signals.json").read_text()))
     prices={s:float(p["price"]) for s,p in meta["positions"].items()}
     prices.update({s:(float(q[0]["bid"])+float(q[0]["ask"]))/2 for s,q in quotes.items() if s not in prices})
     snapshot={**meta,"state":meta["initial_state"]}

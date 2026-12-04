@@ -13,6 +13,78 @@ import pandas as pd
 AI_DECISION_LEDGER = Path(__file__).resolve().parents[2] / "data" / "ai_decisions.jsonl"
 
 
+CREDITED_INCOME_TYPES = {"DIV", "INT", "CGD", "DIVNRA", "INTNRA", "INTTW", "DIVTW"}
+
+
+def portfolio_pnl(activities, positions, account, owner):
+    """Attribute actual cash movements plus ending broker marks for a long book."""
+    from collections import defaultdict
+    from decimal import Decimal
+    zero = Decimal(0)
+    def number(value):
+        value = Decimal(str(value))
+        if not value.is_finite():
+            raise ValueError("non-finite accounting amount")
+        return value
+    rows = defaultdict(lambda: dict.fromkeys(
+        ("market_value", "trade_cash", "unrealized_pnl", "income", "fees"), zero))
+    quantities = defaultdict(Decimal)
+    capital = zero
+    unsupported = set()
+    for item in activities:
+        kind = item["activity_type"]
+        symbol = (item.get("symbol") or "").replace("/", "")
+        if kind == "FILL":
+            if item["side"] not in {"buy", "sell"}:
+                raise ValueError("unsupported fill side")
+            quantity, price = number(item["qty"]), number(item["price"])
+            if not symbol or min(quantity, price) <= 0:
+                raise ValueError("invalid fill in broker history")
+            signed_quantity = quantity if item["side"] == "buy" else -quantity
+            quantities[symbol] += signed_quantity
+            rows[owner(symbol)]["trade_cash"] -= signed_quantity * price
+            continue
+        if kind in {"CSD", "CSW", "JNLC", "ACATC"}:
+            capital += number(item["net_amount"])
+        elif kind in CREDITED_INCOME_TYPES:
+            rows[owner(symbol) if symbol else "account"]["income"] += number(item["net_amount"])
+        elif kind in {"FEE", "DIVFEE", "PTC", "PTR"}:
+            rows[owner(symbol) if symbol else "account"]["fees"] += number(item["net_amount"])
+        else:
+            unsupported.add(kind)
+    for position in positions:
+        symbol = position["symbol"].replace("/", "")
+        row = rows[owner(symbol)]
+        quantities[symbol] -= number(position["qty"])
+        row["market_value"] += number(position["market_value"])
+        row["unrealized_pnl"] += number(position["unrealized_pl"])
+
+    equity = number(account["equity_raw"])
+    cash = capital
+    net_pnl = zero
+    result = []
+    for sleeve, row in rows.items():
+        trade_cash = row.pop("trade_cash")
+        cash += trade_cash + row["income"] + row["fees"]
+        trading_pnl = trade_cash + row["market_value"]
+        row["realized_pnl"] = trading_pnl - row["unrealized_pnl"]
+        row["total_pnl"] = trading_pnl + row["income"] + row["fees"]
+        net_pnl += row["total_pnl"]
+        result.append({"sleeve": sleeve, "weight": float(row["market_value"] / equity) if equity else 0.,
+                       **{key: float(round(value, 2)) for key, value in row.items()}})
+    cash_gap = cash - number(account["cash"])
+    equity_gap = capital + net_pnl - equity
+    holdings_gaps = sorted(symbol for symbol, gap in quantities.items() if abs(gap) > Decimal("0.00001"))
+    tolerance = Decimal("0.25")
+    matched = not unsupported and not holdings_gaps and max(abs(cash_gap), abs(equity_gap)) <= tolerance
+    return {"rows": sorted(result, key=lambda row: -row["market_value"]),
+            "reconciliation": {"status": "MATCHED" if matched else "CHECK_REQUIRED",
+                "cash_difference": float(round(cash_gap, 2)), "equity_difference": float(round(equity_gap, 2)),
+                "net_contributions": float(capital), "net_pnl": float(round(net_pnl, 2)),
+                "tolerance_usd": float(tolerance), "holdings_gaps": holdings_gaps,
+                "unclassified_activities": sorted(unsupported)}}
+
+
 def append_ai_decision(row: dict, path: Path = AI_DECISION_LEDGER) -> None:
     """Append one executed-cycle decision; contains targets, never credentials."""
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -9,7 +9,7 @@ from datetime import datetime,timedelta
 import json
 import math
 
-import pandas as pd
+from .archive_frames import read_frames
 
 from .broker.replay import replay_cycle
 from .live.executor import ExecutorState
@@ -26,10 +26,6 @@ VERSION="production-rules-observed-minutes-v1"
 
 def frame_data(frames):
     return {s:frame_payload(f) for s,f in frames.items()}
-
-
-def read_frames(raw):
-    return {s:pd.DataFrame(r["data"],columns=r["columns"],index=pd.to_datetime(r["index"])) for s,r in raw.items()}
 
 
 def new_book():

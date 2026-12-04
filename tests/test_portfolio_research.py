@@ -79,3 +79,45 @@ def test_production_orchestrator_replay_cannot_access_network_or_private_state()
     assert result["cash"] >= 1990
     assert result["positions"]["QLD"]["qty"] > 0
     assert result["orders"]
+
+
+def test_archived_daily_dates_across_both_dst_transitions():
+    from trading_bot.archive_frames import read_frames
+    days = ["2025-03-07T00:00:00-05:00", "2025-03-10T00:00:00-04:00",
+            "2025-10-31T00:00:00-04:00", "2025-11-03T00:00:00-05:00"]
+    def frame(stamps):
+        return read_frames({"A": {"index": stamps, "columns": ["close"], "data": [[i] for i in range(len(stamps))]}})["A"]
+    assert [t.isoformat() for t in frame(days).index] == days
+    assert frame(["2025-11-03T00:00:00+00:00"]).index[0].day == 3
+    assert frame(["2025-11-03"]).index.tz is None
+    import pytest
+    with pytest.raises(ValueError, match="mixed"):
+        frame(["2025-11-03", days[0]])
+
+
+def test_preopen_successor_can_seal_today_but_not_after_open():
+    from datetime import date
+    from scripts.portfolio_lab import freeze_manifest
+    before = freeze_manifest("new", {}, date(2025, 11, 6), at="2025-11-07T14:29:59Z")
+    after = freeze_manifest("new", {}, date(2025, 11, 6), at="2025-11-07T14:30:00Z")
+    assert before["start_after"] == "2025-11-06" and after["start_after"] == "2025-11-07"
+
+
+def test_capture_compatibility_includes_every_decision_source(tmp_path):
+    from scripts.verify_portfolio_replays import compatible_capture_engines, READERS
+    from trading_bot.broker.evidence import engine_fingerprint
+    import hashlib, json
+    for name in (*READERS, "scripts/run_portfolio.py", "src/trading_bot/live/executor.py"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("original")
+    old = engine_fingerprint(tmp_path)
+    release = tmp_path/"releases"/"old"
+    release.mkdir(parents=True)
+    (release/"manifest.json").write_text(json.dumps({"files": {p:hashlib.sha256(b"original").hexdigest() for p in READERS}}))
+    (tmp_path/READERS[0]).write_text("new offline reader")
+    def compatible():
+        return compatible_capture_engines(tmp_path, tmp_path/"releases", engine_fingerprint(tmp_path))
+    assert old in compatible()
+    (tmp_path/"src/trading_bot/live/executor.py").write_text("changed live trading")
+    assert old not in compatible()

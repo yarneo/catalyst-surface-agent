@@ -269,10 +269,7 @@ def orders_snapshot(limit: int = 25) -> list[dict]:
     return out
 
 
-# Reference SEC yield used to simulate BIL distributions in the paper account.
-# (Alpaca paper trading does NOT credit dividends/interest — confirmed empirically.
-# This is the paper-account fudge factor that makes the equity curve reflect what
-# a live account would actually do.)
+# The reference yield estimates BIL income separately from the broker’s credited distributions.
 BIL_SIM_APR = 0.05
 BIL_PRICE_PROXY = 91.5  # daily moves are sub-bp; flat is fine for the sim
 
@@ -462,12 +459,18 @@ def latest_revalidation() -> dict | None:
 
 
 # ------------------------------ derived data ------------------------------
+@_ttl_cache(300, warm=False)
+def _account_activities():
+    from trading_bot.broker.history import all_activities
+    return all_activities(_broker().config, [])
+
+
 @_ttl_cache(300)
 def _orders_full_history() -> list[dict]:
     """Paginated fill activities, reconciled with complete order status."""
-    from trading_bot.broker.history import all_orders, all_activities, fill_ledger
+    from trading_bot.broker.history import all_orders, fill_ledger
     broker = _broker()
-    return fill_ledger(all_activities(broker.config, ["FILL"]), all_orders(broker._client))
+    return fill_ledger(_account_activities(), all_orders(broker._client))
 
 
 def realized_trades() -> list[dict]:
@@ -588,47 +591,17 @@ def portfolio_risk_snapshot() -> dict:
 
 @_ttl_cache(300)
 def sleeve_attribution_snapshot() -> dict:
-    """Realized + open P&L and current component risk by strategy sleeve."""
-    names = ("etf", "regime", "nasdaq_router", "managed_futures", "cash_park", "crypto", "pead", "unowned")
-    rows = {
-        name: {"sleeve": name, "market_value": 0.0, "realized_pnl": 0.0,
-               "unrealized_pnl": 0.0, "income": 0.0, "risk_contribution": None}
-        for name in names
-    }
-    for trade in realized_trades():
-        rows[_sleeve_name(trade["symbol"])]["realized_pnl"] += float(trade["pnl"])
-    positions = positions_snapshot()
-    for p in positions:
-        row = rows[_sleeve_name(p["symbol"])]
-        row["market_value"] += float(p["market_value"])
-        row["unrealized_pnl"] += float(p["unrealized_pl"])
-    for symbol, amount in income_snapshot().get("by_symbol", {}).items():
-        rows[_sleeve_name(symbol)]["income"] += float(amount)
-
-    risk_by_symbol = _position_risk_contributions()
-    risk_by_sleeve: dict[str, float] = {}
-    for symbol, contribution in risk_by_symbol.items():
+    """Reconcile sleeve cash flows and the remaining marked holdings to broker equity."""
+    from trading_bot.attribution import portfolio_pnl
+    report = portfolio_pnl(_account_activities(), positions_snapshot(), account_snapshot(), _sleeve_name)
+    risk_by_sleeve = {}
+    for symbol, contribution in _position_risk_contributions().items():
         sleeve = _sleeve_name(symbol)
         risk_by_sleeve[sleeve] = risk_by_sleeve.get(sleeve, 0.0) + contribution
-
-    equity = float(account_snapshot().get("equity_raw") or 0.0)
-    result = []
-    for name, row in rows.items():
-        row["total_pnl"] = row["realized_pnl"] + row["unrealized_pnl"] + row["income"]
-        row["weight"] = row["market_value"] / equity if equity else 0.0
-        row["risk_contribution"] = risk_by_sleeve.get(name)
-        for key in ("market_value", "realized_pnl", "unrealized_pnl", "income", "total_pnl"):
-            row[key] = round(row[key], 2)
-        if row["risk_contribution"] is not None:
-            row["risk_contribution"] = round(row["risk_contribution"], 6)
-        if row["market_value"] or row["realized_pnl"] or row["income"]:
-            result.append(row)
-    result.sort(key=lambda r: r["market_value"], reverse=True)
-    return {
-        "rows": result,
-        "risk_method": "recent 180-calendar-day covariance component contribution",
-        "pnl_method": "average-cost realized + broker open mark + credited income; QQQ beta separated from managed futures",
-    }
+    for row in report["rows"]:
+        row["risk_contribution"] = risk_by_sleeve.get(row["sleeve"])
+    return {**report, "risk_method": "recent 180-calendar-day covariance component contribution",
+            "pnl_method": "broker fills plus current holdings, credited income and posted fees"}
 
 
 def ai_attribution_snapshot() -> dict:
@@ -972,9 +945,9 @@ def api_automation():
 
 @_ttl_cache(300)
 def income_snapshot() -> dict:
-    from trading_bot.broker.history import all_activities
+    from trading_bot.attribution import CREDITED_INCOME_TYPES
     from trading_bot.sessions import last_completed_session
-    activities = all_activities(_broker().config, ["DIV", "INT"])
+    activities = [a for a in _account_activities() if a["activity_type"] in CREDITED_INCOME_TYPES]
     out = [{"date": a.get("date") or (a.get("transaction_time") or "")[:10],
             "type": a.get("activity_type"), "symbol": a.get("symbol") or "",
             "amount": float(a.get("net_amount", 0) or 0),
