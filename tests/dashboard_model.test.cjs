@@ -51,3 +51,12 @@ test('research data limits are distinct from bot health and verification failure
   assert.equal(model.research(null).label,'Research status unavailable');
   assert.equal(model.research({report_stale:true}).label,'Research report is behind');
 });
+
+test('a supervised late sale shows progress and keeps failure and stop alerts visible',()=>{
+  const pending = {status:'RECOVERING_OPEN', open_recovery:{status:'AWAITING_SALE_RECOVERY'}};
+  assert.equal(model.health(pending).tone, 'amber');
+  assert.match(model.health(pending).text, /waiting to confirm/);
+  assert.match(model.health({...pending,open_recovery:{status:'RECOVERY_RUNNING'}}).text, /sale filled/i);
+  assert.equal(model.health({...pending,issues:['Intraday protection failed']}).tone, 'neg');
+  assert.equal(model.health({...pending,killed:true}).label, 'Trading stopped');
+});

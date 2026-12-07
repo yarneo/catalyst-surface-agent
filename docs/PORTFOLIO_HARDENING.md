@@ -187,6 +187,7 @@ Run `uv run pytest` for the default suite. Portfolio installations use
 - `scripts/run_portfolio.py --phase open --inspect --no-enrich`: read-only ownership/risk plan.
 - `scripts/run_portfolio.py --phase risk --live --no-enrich`: paper protection only.
 - At 09:35 ET, `scripts/supervise_portfolio_open.py` starts the paper rebalance. Run the same command with `--recover` at 09:40 and 09:45 ET. Both follow-ups share one durable retry. They require an exact broker-confirmed late sale and an empty open-order list before the usual guard recalculates the portfolio.
+- A sale timeout awaiting those checks appears as pending on the dashboard. The original failure stays in the cycle history. An unresolved final check, failed retry, or unrelated opening failure triggers the scheduler alert. Portfolio protection reports its own health throughout.
 - `scripts/portfolio_health.py`: independent completed-work watchdog.
 - `scripts/portfolio_close.py`: report once after the actual exchange close.
 - `scripts/portfolio_lab.py`: frozen research; no order authority.

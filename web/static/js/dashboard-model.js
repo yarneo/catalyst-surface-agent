@@ -50,6 +50,10 @@ const Dashboard = {
       return {label: "Bot running normally", tone: "pos", text: "Scheduled checks are up to date."};
     if (["DEGRADED", "STATE_ERROR"].includes(state) || (automation.issues || []).length)
       return {label: "Bot needs attention", tone: "neg", text: "A scheduled check failed, is overdue, or could not be verified."};
+    if (state === "RECOVERING_OPEN")
+      return {label: "Opening rebalance in progress", tone: "amber", text: automation.open_recovery?.status === "RECOVERY_RUNNING"
+        ? "The sale filled. The bot is recalculating the remaining orders."
+        : "The bot is waiting to confirm a sale before spending the proceeds."};
     return {label: "Bot status unavailable", tone: "amber", text: "We could not verify the latest scheduled checks."};
   },
   research(lab) {
