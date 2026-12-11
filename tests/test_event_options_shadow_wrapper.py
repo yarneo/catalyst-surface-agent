@@ -41,3 +41,6 @@ def test_wrapper_constructs_only_zero_authority_shadow_command(monkeypatch):
     assert Path(plan_command[1]).name == "build_weekly_event_plan.py"
     assert "--production-shadow" in plan_command
     assert "--no-auto-plan" not in plan_command
+    assert "--if-needed" not in plan_command
+    monkeypatch.setattr(sys, "argv", ["run_event_options_shadow", "--plan-only", "--if-needed"])
+    assert module.main() == 0 and "--if-needed" in seen[2][0]

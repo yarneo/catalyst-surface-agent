@@ -56,6 +56,7 @@ from trading_bot.tournament.weekly import (  # noqa: E402
 )
 from trading_bot.tournament.weekly_plan import (  # noqa: E402
     atomic_write_plan,
+    read_plan,
     seal_plan,
 )
 
@@ -358,6 +359,8 @@ def main() -> int:
         help="append-only directory for sealed candidate-level plan snapshots")
     parser.add_argument("--production-shadow", action="store_true",
         help="zero-authority observation profile (2%% per event, 5%% total)")
+    parser.add_argument("--if-needed", action="store_true",
+        help="reuse the sealed plan for the same window, deployment profile and configured account")
     args = parser.parse_args()
     if not 3 <= args.historical_events <= 20:
         parser.error("--historical-events must be in [3, 20]")
@@ -380,6 +383,18 @@ def main() -> int:
     if not key or not secret or not featherless_key or (not args.production_shadow and not expected_account):
         log("plan configuration is incomplete")
         return 5
+    profile = "event_options_shadow" if args.production_shadow else "research"
+    if args.if_needed:
+        try:
+            existing = read_plan(ROOT / args.output)
+            same_week = (_parse_stamp(existing["window"]["start"]) == window.start
+                         and _parse_stamp(existing["window"]["deadline"]) == window.deadline)
+            if (same_week and existing.get("deployment_profile") == profile
+                    and (not expected_account or existing.get("account_sha256") == _account_hash(expected_account))):
+                log("current sealed plan verified; weekly discovery already complete")
+                return 0
+        except (FileNotFoundError, ValueError, TypeError, AttributeError):
+            pass  # A missing or invalid plan needs a fresh discovery run.
     try:
         with MCPClient(str(key), str(secret), live=False, paper=True, timeout=90) as mcp:
             account = mcp.account()
@@ -392,9 +407,8 @@ def main() -> int:
                 minimum_market_cap=args.minimum_market_cap,
                 portfolio_policy=PortfolioPolicy(aggregate_risk_pct=.05, per_event_risk_pct=.02,
                     singleton_risk_pct=.02) if args.production_shadow else PortfolioPolicy(),
-                deployment_profile="event_options_shadow" if args.production_shadow else "research")
+                deployment_profile=profile)
         sealed = seal_plan(plan)
-        atomic_write_plan(ROOT / args.output, sealed)
         archive_name = (
             observed_at.astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             + f"-{sealed['plan_sha256'][:12]}.json")
@@ -426,6 +440,8 @@ def main() -> int:
                     "promotion_reasons": row["promotion"]["reasons"],
                 } for row in sealed["events"]],
             }, recorded_at=observed_at)
+        # A catch-up may reuse the active plan only after its evidence is durable.
+        atomic_write_plan(ROOT / args.output, sealed)
     except Exception as exc:  # noqa: BLE001 — one safe, audited failure boundary
         log(f"weekly plan failed: {type(exc).__name__}: {exc}")
         return 2

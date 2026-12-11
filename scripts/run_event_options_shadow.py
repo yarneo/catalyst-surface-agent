@@ -21,7 +21,10 @@ DATA = "data/event_options_shadow"
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument("--if-needed", action="store_true", help="reuse a current sealed plan with --plan-only")
     args = parser.parse_args()
+    if args.if_needed and not args.plan_only:
+        parser.error("--if-needed requires --plan-only")
     shared = [
         "--env", ".env", "--featherless-env", ".env",
         "--production-shadow",
@@ -34,6 +37,8 @@ def main() -> int:
             "--ledger", f"{DATA}/evidence.jsonl",
             "--archive-dir", f"{DATA}/plans",
         ]
+        if args.if_needed:
+            command.append("--if-needed")
     else:
         command = [
             sys.executable, str(ROOT / "scripts" / "run_weekly_event_agent.py"),
