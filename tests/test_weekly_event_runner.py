@@ -195,6 +195,39 @@ def test_live_flag_still_needs_environment_interlock(runner, monkeypatch, tmp_pa
     assert runner.main() == 5
 
 
+@pytest.mark.parametrize(("when", "expected"), [
+    (dt.datetime(2026, 8, 31, 9, 29, tzinfo=ET), 0),
+    (dt.datetime(2026, 9, 4, 9, 30, tzinfo=ET), 0),
+    (dt.datetime(2026, 9, 7, 9, 30, tzinfo=ET), 2),
+])
+def test_flat_shadow_observer_between_weeks(runner, monkeypatch, tmp_path, when, expected):
+    drive(runner, monkeypatch, tmp_path, when)
+    path = tmp_path / "plan.json"
+    plan = runner.read_plan(path)
+    atomic_write_plan(path, {**plan, "deployment_profile": "event_options_shadow"})
+    sys.argv.append("--production-shadow")
+    monkeypatch.setattr(runner, "MCPClient", lambda *a, **kw: pytest.fail("opened MCP"))
+    monkeypatch.setattr(runner, "_refresh_plan", lambda *a: pytest.fail("ran weekly discovery"))
+    assert runner.main() == expected
+
+
+def test_expired_shadow_plan_still_exits_open_virtual_position(runner, monkeypatch, tmp_path):
+    when = dt.datetime(2026, 9, 4, 9, 30, tzinfo=ET)
+    _, book, _ = drive(runner, monkeypatch, tmp_path, when)
+    path = tmp_path / "plan.json"
+    plan = runner.read_plan(path)
+    atomic_write_plan(path, {**plan, "deployment_profile": "event_options_shadow"})
+    sys.argv.append("--production-shadow")
+    Book(book).add(BookEntry(id="avgo-earnings-2026-09-02", underlying="AVGO",
+                             structure="long_straddle", legs=[], qty=1, entry=10,
+                             max_profit=20, max_loss=10, opened_at=NOW.isoformat()))
+    calls = []
+    monkeypatch.setattr(runner, "_exit_entry",
+                        lambda *a, **kw: calls.append((kw["virtual_book"], kw["reason"])) or 0)
+    assert runner.main() == 0
+    assert calls == [(True, "global weekly deadline")]
+
+
 def test_closed_entry_is_never_recovered_from_its_old_intent(
         runner, tmp_path, monkeypatch):
     book = Book(tmp_path / "book.json")

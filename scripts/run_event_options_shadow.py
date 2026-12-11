@@ -37,7 +37,7 @@ def main() -> int:
     else:
         command = [
             sys.executable, str(ROOT / "scripts" / "run_weekly_event_agent.py"),
-            *shared,
+            *shared, "--no-auto-plan",
             "--plan", f"{DATA}/weekly_plan.json",
             "--book", f"{DATA}/virtual_book.json",
             "--ledger", f"{DATA}/evidence.jsonl",

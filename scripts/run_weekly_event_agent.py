@@ -568,6 +568,15 @@ def main() -> int:
             log("shadow profile refused a plan built for another deployment")
             return 5
         window = _window(plan)
+        if args.production_shadow and args.no_auto_plan and not book.open_entries:
+            # The scheduled weekly discovery job owns this plan. A flat observer
+            # has no work between windows, but must surface a missed rollover.
+            if now >= window.start + dt.timedelta(weeks=1) and now >= window.deadline:
+                log("current week's shadow plan is missing; check the weekly planner")
+                return 2
+            if now < window.start or now >= window.deadline:
+                log("outside the shadow plan window; virtual book is flat")
+                return 0
         if now >= window.deadline and not book.open_entries and not args.no_auto_plan:
             if _refresh_plan(args, window) != 0:
                 log("automatic week rollover failed")

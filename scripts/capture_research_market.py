@@ -68,6 +68,7 @@ def run():
     quotes,at,retry=observe_quotes(plan["symbols"],feed=feed,initial=initial)
     row=capture_tick(folder,plan,quotes,at=at)
     if row is None:return {"status":"OUTSIDE_WINDOW"}
+    print(f"Research tick on disk at {row['at']} for {len(row['quotes'])} symbols. Updating session coverage.", flush=True)
     coverage=quote_coverage(folder,plan,through=at)
     health={"status":"DATA_BLOCKED" if not quotes else "QUOTE_GAPS" if coverage["quote_gap_minutes_by_symbol"] or coverage["missing_tick_minutes"] else "COLLECTING",
         "at":at,"session":str(now.date()),"cohort":active["cohort"],"feed":feed,
